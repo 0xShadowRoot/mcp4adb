@@ -27,11 +27,13 @@
 pub mod schema;
 
 mod app;
+mod components;
 mod device;
 mod diagnostics;
 mod files;
 mod input;
 mod network;
+mod settings;
 mod simulation;
 
 use crate::adb::{self, Device};
@@ -59,6 +61,7 @@ pub enum Toolset {
     Diagnostics,
     Files,
     Network,
+    Settings,
     Simulation,
 }
 
@@ -70,6 +73,7 @@ impl Toolset {
         Toolset::Diagnostics,
         Toolset::Files,
         Toolset::Network,
+        Toolset::Settings,
         Toolset::Simulation,
     ];
 
@@ -81,6 +85,7 @@ impl Toolset {
             Toolset::Diagnostics => "diagnostics",
             Toolset::Files => "files",
             Toolset::Network => "network",
+            Toolset::Settings => "settings",
             Toolset::Simulation => "simulation",
         }
     }
@@ -294,9 +299,11 @@ impl ToolRegistry {
         device::register(&mut b);
         input::register(&mut b);
         app::register(&mut b);
+        components::register(&mut b);
         diagnostics::register(&mut b);
         files::register(&mut b);
         network::register(&mut b);
+        settings::register(&mut b);
         simulation::register(&mut b);
 
         let mut index = HashMap::new();
@@ -342,7 +349,7 @@ mod tests {
     #[test]
     fn every_schema_is_agent_friendly() {
         let reg = ToolRegistry::new(&Config::default());
-        assert!(reg.len() >= 25);
+        assert!(reg.len() >= 50);
         for d in reg.descriptors() {
             assert!(d.name.starts_with("adb_"), "{}", d.name);
             assert!(d.name.len() <= 64, "{}", d.name);
@@ -352,6 +359,7 @@ mod tests {
             let text = s.to_string();
             assert!(!text.contains("\"null\""), "{} has nullable types: {text}", d.name);
             assert!(!text.contains("$ref"), "{} has $ref: {text}", d.name);
+            assert!(!text.contains("oneOf") && !text.contains("anyOf"), "{} has unions: {text}", d.name);
             assert!(!text.contains("$schema"), "{} leaks $schema", d.name);
         }
     }

@@ -126,6 +126,7 @@ impl Tool for Text {
 #[derive(Deserialize, JsonSchema)]
 pub struct KeyEventArgs {
     /// Key name or code: BACK, HOME, ENTER, APP_SWITCH, POWER, VOLUME_UP, DEL, TAB, DPAD_DOWN, or KEYCODE_* / numeric code.
+    #[serde(alias = "key_code", deserialize_with = "string_or_number")]
     key: String,
     /// Send as a long press.
     #[serde(default)]
@@ -148,6 +149,15 @@ impl Tool for KeyEvent {
         let flag = if a.long_press { "--longpress " } else { "" };
         let out = ctx.device()?.shell(format!("input keyevent {flag}{key}"))?;
         Ok(ToolOutput::text(format!("Sent {key}. {}", out.trim())))
+    }
+}
+
+/// Accepts `"BACK"` as well as `4` (legacy `key_code` integer callers).
+fn string_or_number<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    match serde_json::Value::deserialize(d)? {
+        serde_json::Value::String(s) => Ok(s),
+        serde_json::Value::Number(n) => Ok(n.to_string()),
+        other => Err(serde::de::Error::custom(format!("expected key name or code, got {other}"))),
     }
 }
 

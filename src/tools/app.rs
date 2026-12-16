@@ -9,6 +9,7 @@ use serde::Deserialize;
 pub fn register(r: &mut RegistryBuilder) {
     r.add(ListPackages)
         .add(InstallApp)
+        .add(InstallMultiple)
         .add(LaunchApp)
         .add(ForceStop)
         .add(ClearAppData)
@@ -17,11 +18,25 @@ pub fn register(r: &mut RegistryBuilder) {
 
 // ---------------------------------------------------------------------------
 
+#[derive(Deserialize, JsonSchema, Clone, Copy, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum PackageScope {
+    #[default]
+    All,
+    ThirdParty,
+    System,
+    Enabled,
+    Disabled,
+}
+
 #[derive(Deserialize, JsonSchema)]
 pub struct ListPackagesArgs {
     /// Only return packages whose name contains this substring.
     filter: Option<String>,
-    /// Only user-installed (third-party) apps.
+    /// Which packages to list (default all).
+    #[serde(default)]
+    scope: PackageScope,
+    /// Shortcut for scope=third_party.
     #[serde(default)]
     third_party_only: bool,
 }
@@ -32,13 +47,20 @@ impl Tool for ListPackages {
     const SPEC: ToolSpec = ToolSpec {
         name: "adb_list_packages",
         title: "List packages",
-        description: "List installed application package names, optionally filtered by substring or limited to third-party apps.",
+        description: "List installed application package names, filtered by substring and/or scope (third-party, system, enabled, disabled).",
         toolset: Toolset::App,
         hints: Hints::READ_ONLY,
         target: Target::Device,
     };
     fn run(&self, ctx: &ToolContext, a: ListPackagesArgs) -> Result<ToolOutput> {
-        let flag = if a.third_party_only { " -3" } else { "" };
+        let scope = if a.third_party_only { PackageScope::ThirdParty } else { a.scope };
+        let flag = match scope {
+            PackageScope::All => "",
+            PackageScope::ThirdParty => " -3",
+            PackageScope::System => " -s",
+            PackageScope::Enabled => " -e",
+            PackageScope::Disabled => " -d",
+        };
         let out = ctx.device()?.shell(format!("pm list packages{flag}"))?;
         let needle = a.filter.map(|f| f.to_lowercase());
         let mut pkgs: Vec<&str> = out
@@ -64,6 +86,12 @@ pub struct InstallArgs {
     /// Grant all runtime permissions at install time.
     #[serde(default)]
     grant_permissions: bool,
+    /// Allow installing an older version over a newer one (-d).
+    #[serde(default)]
+    allow_downgrade: bool,
+    /// Allow test-only APKs (android:testOnly) (-t).
+    #[serde(default)]
+    test_only: bool,
 }
 
 fn yes() -> bool {
@@ -93,12 +121,61 @@ impl Tool for InstallApp {
         if a.grant_permissions {
             args.push("-g");
         }
+        if a.allow_downgrade {
+            args.push("-d");
+        }
+        if a.test_only {
+            args.push("-t");
+        }
         args.push(&a.apk_path);
         let out = d.host_adb(&args)?;
         if !out.contains("Success") {
             bail!("Install did not report success: {out}");
         }
         Ok(ToolOutput::text(format!("Installed {} on {}.\n{out}", a.apk_path, d.serial)))
+    }
+}
+
+// ---------------------------------------------------------------------------
+
+#[derive(Deserialize, JsonSchema)]
+pub struct InstallMultipleArgs {
+    /// Host paths of the base APK and all split APKs of one app.
+    apk_paths: Vec<String>,
+    /// Grant all runtime permissions at install time.
+    #[serde(default)]
+    grant_permissions: bool,
+}
+
+pub struct InstallMultiple;
+impl Tool for InstallMultiple {
+    type Args = InstallMultipleArgs;
+    const SPEC: ToolSpec = ToolSpec {
+        name: "adb_install_multiple",
+        title: "Install split APKs",
+        description: "Install an app delivered as a base APK plus split APKs (adb install-multiple), e.g. extracted from an App Bundle.",
+        toolset: Toolset::App,
+        hints: Hints::IDEMPOTENT,
+        target: Target::Device,
+    };
+    fn run(&self, ctx: &ToolContext, a: InstallMultipleArgs) -> Result<ToolOutput> {
+        if a.apk_paths.is_empty() {
+            bail!("`apk_paths` must contain at least one APK");
+        }
+        if let Some(missing) = a.apk_paths.iter().find(|p| !std::path::Path::new(p).is_file()) {
+            bail!("APK not found on host: {missing}");
+        }
+        let d = ctx.device()?;
+        let mut args = vec!["install-multiple", "-r"];
+        if a.grant_permissions {
+            args.push("-g");
+        }
+        args.extend(a.apk_paths.iter().map(String::as_str));
+        let out = d.host_adb(&args)?;
+        if !out.contains("Success") {
+            bail!("install-multiple did not report success: {out}");
+        }
+        Ok(ToolOutput::text(format!("Installed {} APK(s) on {}.\n{out}", a.apk_paths.len(), d.serial)))
     }
 }
 

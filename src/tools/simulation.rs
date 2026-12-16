@@ -7,7 +7,17 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 
 pub fn register(r: &mut RegistryBuilder) {
-    r.add(MockLocation).add(SimulateSms).add(SimulateCall).add(SetBattery).add(SetLocale);
+    r.add(MockLocation)
+        .add(SimulateSensor)
+        .add(MockBiometric)
+        .add(SimulateSms)
+        .add(SimulateMms)
+        .add(SimulateSmsDelivery)
+        .add(SimulateCall)
+        .add(SimulateCallState)
+        .add(SimulateUssd)
+        .add(SetBattery)
+        .add(SetLocale);
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -181,5 +191,227 @@ impl Tool for SetLocale {
             bail!("Could not change locale (root required): {}", out.trim());
         }
         Ok(ToolOutput::text(format!("Locale set to {tag}; runtime restarting (wait ~10-30s before the next action).")))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Sensors & biometrics (emulator console)
+// ---------------------------------------------------------------------------
+
+#[derive(Deserialize, JsonSchema)]
+pub struct SensorArgs {
+    /// Emulator sensor name: acceleration, gyroscope, magnetic-field, orientation, temperature, proximity, light, pressure, humidity.
+    sensor: String,
+    /// Colon-separated values, e.g. `50` for light or `0:9.8:0` for acceleration.
+    values: String,
+}
+
+pub struct SimulateSensor;
+impl Tool for SimulateSensor {
+    type Args = SensorArgs;
+    const SPEC: ToolSpec = ToolSpec {
+        name: "adb_simulate_sensor",
+        title: "Inject sensor values",
+        description: "Set virtual sensor readings on the emulator (light, proximity, acceleration, ...). Emulator only.",
+        toolset: Toolset::Simulation,
+        hints: Hints::IDEMPOTENT,
+        target: Target::Device,
+    };
+    fn run(&self, ctx: &ToolContext, a: SensorArgs) -> Result<ToolOutput> {
+        if a.sensor.is_empty() || !a.sensor.chars().all(|c| c.is_ascii_lowercase() || c == '-') {
+            bail!("Invalid sensor name '{}'", a.sensor);
+        }
+        if a.values.is_empty() || !a.values.chars().all(|c| c.is_ascii_digit() || ".:-".contains(c)) {
+            bail!("Invalid sensor values '{}' (numbers separated by ':')", a.values);
+        }
+        ctx.device()?.emu(&["sensor", "set", &a.sensor, &a.values])?;
+        Ok(ToolOutput::text(format!("Sensor {} set to {}.", a.sensor, a.values)))
+    }
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct BiometricArgs {
+    /// true = touch an enrolled finger (auth succeeds), false = touch an unknown finger (auth fails).
+    #[serde(default = "yes")]
+    success: bool,
+    /// Fingerprint id enrolled in Settings (default 1).
+    #[serde(default = "one")]
+    finger_id: u32,
+}
+
+fn yes() -> bool {
+    true
+}
+fn one() -> u32 {
+    1
+}
+
+pub struct MockBiometric;
+impl Tool for MockBiometric {
+    type Args = BiometricArgs;
+    const SPEC: ToolSpec = ToolSpec {
+        name: "adb_mock_biometric",
+        title: "Simulate fingerprint",
+        description: "Simulate a fingerprint touch on the emulator while a BiometricPrompt is showing. Enroll a fingerprint (using the same finger_id) in Settings first. Emulator only.",
+        toolset: Toolset::Simulation,
+        hints: Hints::ACTION,
+        target: Target::Device,
+    };
+    fn run(&self, ctx: &ToolContext, a: BiometricArgs) -> Result<ToolOutput> {
+        // An id that was never enrolled is rejected by the framework -> failed auth.
+        let id = if a.success { a.finger_id } else { 9999 };
+        ctx.device()?.emu(&["finger", "touch", &id.to_string()])?;
+        Ok(ToolOutput::text(format!(
+            "Fingerprint touch sent (expected result: {}).",
+            if a.success { "success" } else { "failure" }
+        )))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Additional telephony
+// ---------------------------------------------------------------------------
+
+#[derive(Deserialize, JsonSchema)]
+pub struct MmsArgs {
+    /// Sender phone number (default +15555215554).
+    #[serde(default = "default_number")]
+    sender: String,
+    /// MMS subject line.
+    #[serde(default = "default_subject")]
+    subject: String,
+}
+
+fn default_subject() -> String {
+    "MMS Test Subject".into()
+}
+
+pub struct SimulateMms;
+impl Tool for SimulateMms {
+    type Args = MmsArgs;
+    const SPEC: ToolSpec = ToolSpec {
+        name: "adb_simulate_mms",
+        title: "Simulate MMS broadcast",
+        description: "Broadcast a synthetic incoming-MMS/data-SMS intent to exercise receivers. This is a protected broadcast: requires root (or a receiver that does not check the sender).",
+        toolset: Toolset::Simulation,
+        hints: Hints::ACTION,
+        target: Target::Device,
+    };
+    fn run(&self, ctx: &ToolContext, a: MmsArgs) -> Result<ToolOutput> {
+        validate_phone(&a.sender)?;
+        let out = ctx.device()?.shell(format!(
+            "am broadcast -a android.intent.action.DATA_SMS_RECEIVED -d mms://localhost --es subject {} --es originating_address {}",
+            sh_quote(&a.subject),
+            sh_quote(&a.sender)
+        ))?;
+        protected_broadcast_result(out)
+    }
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct SmsDeliveryArgs {
+    /// Recipient phone number the delivery report refers to.
+    #[serde(default = "default_number")]
+    recipient: String,
+}
+
+pub struct SimulateSmsDelivery;
+impl Tool for SimulateSmsDelivery {
+    type Args = SmsDeliveryArgs;
+    const SPEC: ToolSpec = ToolSpec {
+        name: "adb_simulate_sms_delivery",
+        title: "Simulate SMS delivery report",
+        description: "Broadcast a synthetic SMS delivery intent to exercise delivery-report handling. Protected broadcast: requires root.",
+        toolset: Toolset::Simulation,
+        hints: Hints::ACTION,
+        target: Target::Device,
+    };
+    fn run(&self, ctx: &ToolContext, a: SmsDeliveryArgs) -> Result<ToolOutput> {
+        validate_phone(&a.recipient)?;
+        let out = ctx.device()?.shell(format!(
+            "am broadcast -a android.provider.Telephony.SMS_DELIVER --es recipient {}",
+            sh_quote(&a.recipient)
+        ))?;
+        protected_broadcast_result(out)
+    }
+}
+
+fn protected_broadcast_result(out: String) -> Result<ToolOutput> {
+    if out.contains("SecurityException") {
+        bail!("Android rejected the protected broadcast (root required).\n{}", out.trim());
+    }
+    Ok(ToolOutput::text(out.trim().to_string()))
+}
+
+#[derive(Deserialize, JsonSchema, Clone, Copy)]
+#[serde(rename_all = "UPPERCASE")]
+pub enum CallState {
+    Ringing,
+    Offhook,
+    Idle,
+    Hold,
+    Busy,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct CallStateArgs {
+    /// Target telephony state.
+    state: CallState,
+    /// Phone number of the call (default +15555215554).
+    #[serde(default = "default_number")]
+    phone_number: String,
+}
+
+pub struct SimulateCallState;
+impl Tool for SimulateCallState {
+    type Args = CallStateArgs;
+    const SPEC: ToolSpec = ToolSpec {
+        name: "adb_simulate_call_state",
+        title: "Change call state",
+        description: "Drive an emulated phone call through its lifecycle: RINGING (incoming), OFFHOOK (answer), HOLD, BUSY, IDLE (hang up). Emulator only.",
+        toolset: Toolset::Simulation,
+        hints: Hints::ACTION,
+        target: Target::Device,
+    };
+    fn run(&self, ctx: &ToolContext, a: CallStateArgs) -> Result<ToolOutput> {
+        validate_phone(&a.phone_number)?;
+        let verb = match a.state {
+            CallState::Ringing => "call",
+            CallState::Offhook => "accept",
+            CallState::Idle => "cancel",
+            CallState::Hold => "hold",
+            CallState::Busy => "busy",
+        };
+        ctx.device()?.emu(&["gsm", verb, &a.phone_number])?;
+        Ok(ToolOutput::text(format!("Call {} -> gsm {verb}.", a.phone_number)))
+    }
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct UssdArgs {
+    /// USSD / MMI code such as `*#06#` or `*123#`.
+    ussd_code: String,
+}
+
+pub struct SimulateUssd;
+impl Tool for SimulateUssd {
+    type Args = UssdArgs;
+    const SPEC: ToolSpec = ToolSpec {
+        name: "adb_simulate_ussd",
+        title: "Dial USSD code",
+        description: "Dial a USSD/MMI code through the dialer (e.g. *#06# for IMEI) to test USSD handling.",
+        toolset: Toolset::Simulation,
+        hints: Hints::ACTION,
+        target: Target::Device,
+    };
+    fn run(&self, ctx: &ToolContext, a: UssdArgs) -> Result<ToolOutput> {
+        if a.ussd_code.is_empty() || !a.ussd_code.chars().all(|c| c.is_ascii_digit() || c == '*' || c == '#') {
+            bail!("Invalid USSD code '{}' (digits, * and # only)", a.ussd_code);
+        }
+        let encoded = a.ussd_code.replace('#', "%23");
+        let out = ctx
+            .device()?
+            .shell(format!("am start -a android.intent.action.CALL -d {}", sh_quote(&format!("tel:{encoded}"))))?;
+        Ok(ToolOutput::text(format!("Dialed {}. {}", a.ussd_code, out.trim())))
     }
 }
