@@ -17,8 +17,12 @@ jobs:
             target_name: mcp4adb-linux-amd64
             file_path: target/release/mcp4adb
           - os: macos-latest
-            target_name: mcp4adb-macos-amd64
+            target_name: mcp4adb-macos-arm64
             file_path: target/release/mcp4adb
+          - os: macos-latest # Intel build cross-compiled on Apple Silicon
+            target_name: mcp4adb-macos-amd64
+            rust_target: x86_64-apple-darwin
+            file_path: target/x86_64-apple-darwin/release/mcp4adb
           - os: windows-latest
             target_name: mcp4adb-windows-amd64.exe
             file_path: target/release/mcp4adb.exe
@@ -29,9 +33,15 @@ jobs:
 
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.rust_target }}
+
+      - name: Run tests
+        run: cargo test --locked
 
       - name: Build release binary
-        run: cargo build --release
+        shell: bash
+        run: cargo build --release --locked ${{ matrix.rust_target && format('--target {0}', matrix.rust_target) || '' }}
 
       - name: Prepare binary name
         shell: bash
@@ -42,11 +52,13 @@ jobs:
       - name: Upload build artifact
         uses: actions/upload-artifact@v4
         with:
-          name: artifact-${{ matrix.os }}
+          name: artifact-${{ matrix.target_name }}
           path: dist/*
 
   release:
     needs: build
+    # Only publish when triggered by a version tag (manual runs just build + test).
+    if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:
       contents: write # Required to create a GitHub release and upload assets
@@ -67,5 +79,6 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           files: final-release/*
+          generate_release_notes: true
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
