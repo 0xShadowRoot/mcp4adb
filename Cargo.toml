@@ -9,4 +9,11 @@ serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 radb = "0.1"
 anyhow = "1.0"
-async-trait = "0.1"
+# Typed tool arguments -> JSON Schema generated at runtime (no json! macro trees)
+schemars = "1"
+# Encode raw screencap bytes into MCP `image` content
+base64 = "0.22"
+# Typed tool arguments -> JSON Schema generated at runtime (no json! macro trees)
+schemars = "1"
+# Encode raw screencap bytes into MCP `image` content
+base64 = "0.22"
